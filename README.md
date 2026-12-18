@@ -496,6 +496,15 @@ helm upgrade silo silo/silo --reuse-values
 ```
 
 <details>
+<summary><strong>0.5.3</strong> — Fix <code>take-ownership</code> init mounts &amp; capabilities</summary>
+
+- Mounted the four app-owned volumes (`artwork`, `backups`, `compat`, `plugins`) onto the `take-ownership` init container (they were omitted in `0.5.2`, causing the init container to silently skip them).
+- Added `FOWNER` alongside `CHOWN` and `DAC_OVERRIDE` so `chmod 700` on `/var/lib/silo/plugins` (and `@sigstore-tuf`) succeeds after `chown` drops ownership from root to `PUID:PGID`.
+- Hardened the init script with `set -eu` (removing `|| true` suppression), quoted paths, pruned `lost+found`, and guarded nil `silo.persistence.*` entries.
+
+</details>
+
+<details>
 <summary><strong>0.5.2</strong> — <code>take-ownership</code> init & permissions audit</summary>
 
 - Added the `take-ownership` init container (rendered by default, skipped in `nonRootMode`) to chown app-owned mounts (`plugins`, `artwork`, `compat`, `backups`) to `PUID:PGID` and keep the plugin cache root private (`0700`).

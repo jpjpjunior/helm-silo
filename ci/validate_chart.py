@@ -112,13 +112,23 @@ def a_default(ds):
     ocap = osec.get("capabilities", {})
     check(own and osec.get("runAsUser") == 0 and not osec.get("runAsNonRoot"),
           f"A: take-ownership runs as root ({osec})")
-    check(ocap.get("drop") == ["ALL"] and ocap.get("add") == ["CHOWN", "DAC_OVERRIDE"],
+    check(ocap.get("drop") == ["ALL"] and ocap.get("add") == ["CHOWN", "DAC_OVERRIDE", "FOWNER"],
           f"A: take-ownership minimal caps ({ocap})")
+    omounts = {m["name"]: m["mountPath"] for m in own.get("volumeMounts", [])}
+    expected_omounts = {
+        "artwork": "/var/lib/silo/artwork",
+        "backups": "/var/lib/silo/backups",
+        "compat": "/var/lib/silo/compat",
+        "plugins": "/var/lib/silo/plugins",
+    }
+    check(omounts == expected_omounts, f"A: take-ownership volumeMounts ({omounts})")
     oscript = (own.get("args") or [""])[0]
-    check("chmod 700 /var/lib/silo/plugins" in oscript and "@sigstore-tuf" in oscript
+    check('chmod 700 "/var/lib/silo/plugins"' in oscript and "@sigstore-tuf" in oscript
           and "/var/lib/silo/artwork" in oscript and "/var/lib/silo/compat" in oscript
           and "/var/lib/silo/backups" in oscript,
           "A: take-ownership covers app-owned mounts + private plugin cache")
+    check("set -eu" in oscript and "|| true" not in oscript and "lost+found" in oscript,
+          "A: take-ownership fails loudly (set -eu, no || true) and prunes lost+found")
     icscript = (ic0.get("args") or [""])[0]
     check("postgres" in icscript and "redis" in icscript, "A: initContainer waits on postgres+redis")
     # securityContext / strategy / grace
