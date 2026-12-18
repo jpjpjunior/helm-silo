@@ -10,6 +10,10 @@ version: 0.5.2
 appVersion: "latest"
 kubeVersion: ">=1.25.0-0"
 home: https://siloserver.org
+icon: https://raw.githubusercontent.com/jpjpjunior/helm-silo/main/assets/logo.png
+sources:
+  - https://github.com/jpjpjunior/helm-silo
+  - https://github.com/Silo-Server/silo-server
 keywords:
   - media
   - streaming
@@ -19,6 +23,8 @@ keywords:
   - redis
   - dragonflydb
   - meilisearch
-maintainers: [] # add yourself before publishing to a chart repo / Artifact Hub
+maintainers:
+  - name: jpjpjunior
+    url: https://github.com/jpjpjunior
 annotations:
   category: Media

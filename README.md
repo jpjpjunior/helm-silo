@@ -1,109 +1,185 @@
-# silo
+<div align="center">
 
-Helm chart for [Silo](https://siloserver.org) — a self-hosted media server with
-Jellyfin-compatible (port 8096) and Audiobookshelf-compatible (port 13378)
-endpoints — packaged for Kubernetes together with the in-cluster services it
-needs: PostgreSQL (pgvector image), Redis, and optionally Meilisearch.
+<img src="assets/logo.png" alt="helm-silo logo" width="160" />
 
-It is a direct conversion of the upstream multi-container layout
-(`docker-compose.advanced.yml`), which runs each service in its own
-container/pod instead of Silo's omnibus single container.
+# helm-silo
+
+**A self-contained, community Helm chart for [Silo](https://siloserver.org) — the self-hosted media server.**
+
+[![Chart Version](https://img.shields.io/github/v/tag/jpjpjunior/helm-silo?sort=semver&style=flat-square&logo=helm&logoColor=white&label=chart&color=0034FB)](https://github.com/jpjpjunior/helm-silo/tags)
+[![Kubernetes](https://img.shields.io/badge/kubernetes-%3E%3D1.25-326CE5?style=flat-square&logo=kubernetes&logoColor=white)](Chart.yaml)
+[![Helm](https://img.shields.io/badge/helm-v3-0F1689?style=flat-square&logo=helm&logoColor=white)](https://helm.sh)
+[![CI](https://img.shields.io/github/actions/workflow/status/jpjpjunior/helm-silo/chart.yml?branch=main&style=flat-square&label=CI)](.github/workflows/chart.yml)
+
+[Quick Start](#quick-start) · [Resources](#what-the-chart-creates) · [Configuration](#configuration) · [Values Reference](#values-reference) · [Upgrades](#upgrades) · [Migrating from Compose](#migrating-from-docker-compose)
+
+</div>
+
+---
+
+> [!WARNING]
+> **Heavy alpha development — expect breaking changes.**
+> Both this Helm chart and upstream [Silo](https://github.com/Silo-Server/silo-server) are under active pre-release development. Chart values, defaults, APIs, configuration, and database migrations may change or break without much notice before 1.0. Always back up your database, `SECRET_KEY`, and persistent data before upgrading.
+
+**`helm-silo`** packages [Silo](https://github.com/Silo-Server/silo-server) — with Jellyfin-compatible (`8096`) and Audiobookshelf-compatible (`13378`) endpoints — alongside the in-cluster services it needs: **PostgreSQL** (`pgvector`), **Redis** (or **DragonflyDB**), and optional **Meilisearch**.
+
+It is a direct conversion of upstream's multi-container layout (`docker-compose.advanced.yml`), running each service in its own pod instead of Silo's omnibus single container.
+
+> [!NOTE]
+> This is an **unofficial, community-maintained** Helm chart for [Silo](https://siloserver.org) and is not affiliated with or endorsed by Silo Media L.L.C.
+
+---
+
+## Highlights
+
+- **Single-command stack** — Silo, PostgreSQL (`pgvector:pg18`), and Redis (`8.4-alpine`) out of the box, with optional **DragonflyDB** and **Meilisearch**.
+- **Bring your own datastores** — Disable any built-in backend and wire external services (e.g. CloudNativePG) via URL overrides or existing Kubernetes `Secret`s.
+- **Gateway API native** — Exposes the web UI plus optional dedicated `HTTPRoute`s for Jellyfin and Audiobookshelf clients (`gateway.networking.k8s.io/v1`), attaching to an existing `Gateway` or provisioning its own.
+- **Hardware transcoding** — First-class toggles for Intel/AMD **VA-API / Quick Sync** (`/dev/dri`) and **NVIDIA NVENC**.
+- **Security & data safety** — Opt-in default-deny `NetworkPolicy` per datastore, opt-in `dropAllCapabilities`, a `nonRootMode` escape hatch for `restricted` Pod Security namespaces, and `helm.sh/resource-policy: keep` on all chart-managed PVCs.
+- **Fail-fast validation** — Strict `values.schema.json` plus render-time guards catch missing secrets, conflicting cache backends, and misconfigured gateways before touching the cluster.
+
+---
 
 ## Requirements
 
-- Kubernetes **1.25+** (`kubeVersion: ">=1.25.0-0"`)
-- Helm 3
-- A default (or explicitly configured) storage provisioner with
-  PersistentVolume support
-- Optional: the [Gateway API](https://gateway-api.sigs.k8s.io) CRDs (standard
-  channel, v1.0+) if you use `gateway.enabled` — they ship with neither
-  Kubernetes nor this chart
-- The `silo` pod must run on a node that can reach your media storage
-  (see [Media](#media))
+| Requirement | Notes |
+| --- | --- |
+| **Kubernetes** | `1.25+` (`kubeVersion: ">=1.25.0-0"`) |
+| **Helm** | `v3` |
+| **Storage** | A default (or explicitly configured) StorageClass with `PersistentVolume` support |
+| **Media access** | The `silo` pod must schedule onto a node that can reach your media storage (see [Media](#media)) |
+| **Gateway API CRDs** *(optional)* | Standard channel `v1.0+` if enabling `gateway.enabled` — not shipped with Kubernetes or this chart |
+| **NetworkPolicy CNI** *(optional)* | Required if enabling `networkPolicy.enabled` (e.g. Calico, Cilium, kube-router; Flannel does not enforce policies) |
 
-## Quick start
+---
 
-1. Create the at-rest credential encryption master key (Silo refuses to start
-   without it):
+## Quick Start
 
-   ```console
-   openssl rand -base64 48
-   kubectl create secret generic silo-secrets \
-     --from-literal=SECRET_KEY='<paste the generated key>'
-   ```
+### 1. Add the Helm repository
 
-   Back this key up apart from your database dumps — without it, encrypted
-   secrets cannot be recovered.
+```console
+helm repo add silo https://jpjpjunior.github.io/helm-silo
+helm repo update
+```
 
-2. Install:
+### 2. Create the encryption master key
 
-   ```console
-   helm install silo ./silo \
-     --set silo.existingSecret=silo-secrets
-   ```
+Silo refuses to start without `SECRET_KEY` (used for at-rest credential encryption):
 
-3. Reach the web UI at service port `8090`, the Jellyfin-compatible API at
-   `8096` and the Audiobookshelf-compatible API at `13378`. With the default
-   `ClusterIP` service, use port-forwarding or put an Ingress/Gateway in
-   front (see [Gateway API](#gateway-api)); the Jellyfin/Audiobookshelf
-   client apps generally need direct access to those ports, so on clusters
-   without one set `service.type=LoadBalancer` (or `NodePort`).
+```console
+kubectl create secret generic silo-secrets \
+  --from-literal=SECRET_KEY="$(openssl rand -base64 48)"
+```
+
+> [!IMPORTANT]
+> Back this key up separately from your database dumps — without it, encrypted credentials cannot be recovered.
+
+### 3. Install the chart
+
+```console
+helm install silo silo/silo \
+  --set silo.existingSecret=silo-secrets
+```
+
+<details>
+<summary>Alternative: install from a local checkout</summary>
+
+```console
+git clone https://github.com/jpjpjunior/helm-silo.git
+cd helm-silo
+helm install silo . --set silo.existingSecret=silo-secrets
+```
+
+</details>
+
+### 4. Access Silo
+
+With the default `ClusterIP` service, port-forward the web UI for a quick look:
+
+```console
+kubectl port-forward svc/silo 8090:8090
+# → http://localhost:8090
+```
+
+| Endpoint | Service Port | Container Port | Notes |
+| --- | --- | --- | --- |
+| **Web UI** | `8090` | `8080` | Browser UI & admin interface |
+| **Jellyfin-compat** | `8096` | `8096` | Infuse, Findroid, VidHub, etc. |
+| **Audiobookshelf-compat** | `13378` | `13378` | Audiobook client apps (beta upstream) |
+
+For permanent access, put a [Gateway API](#gateway-api) route in front of the service or set `service.type=LoadBalancer` / `NodePort` (Jellyfin and Audiobookshelf clients generally expect direct access to their dedicated hostnames or ports).
+
+You can also smoke-test a running release at any time:
+
+```console
+helm test silo
+```
+
+---
 
 ## What the chart creates
 
 | Kind | Name | Purpose |
 | --- | --- | --- |
-| StatefulSet + headless Service | `<release>-postgres` | pgvector/pgvector:pg18, `listen_addresses=*`, `pg_stat_statements` preloaded |
-| StatefulSet + headless Service | `<release>-redis` | redis:8.4-alpine (pinned minor, default cache backend) |
-| StatefulSet + headless Service | `<release>-meilisearch` | getmeili/meilisearch:v1.54.0 (pinned), only with `meilisearch.enabled=true` |
-| StatefulSet + headless Service | `<release>-dragonfly` | DragonflyDB v2.0.2 (pinned), only with `dragonfly.enabled=true` — replaces the Redis one |
-| Deployment | `<release>` | Silo itself |
-| Service | `<release>` | one Service carrying web (8090→8080), jellyfin (8096), audiobookshelf (13378) |
-| PVCs | `<release>-{media,plugins,artwork,compat,transcode,download-artifacts,catalog-seeds}` | silo's data directories |
-| PVCs | via volumeClaimTemplates | postgres / redis / dragonfly / meilisearch data |
-| Secret | `<release>-postgres-auth` | generated PostgreSQL password + assembled `DATABASE_URL` (skipped when you bring `postgres.auth.existingSecret`; with `existingSecretUrlKey` the URL comes from your secret via valueFrom) |
-| Gateway (optional) | `<release>-gateway` | only with `gateway.gateway.create=true`; otherwise HTTPRoutes attach to your existing Gateway |
-| HTTPRoute(s) (optional) | `<release>` (+ `<release>-jellyfin`, `<release>-audiobookshelf`) | only with `gateway.enabled=true` |
-| NetworkPolicy(s) (optional) | `<release>-{postgres,redis,dragonfly,meilisearch}` | default-deny ingress+egress per datastore, only with `networkPolicy.enabled=true` |
-| Job (helm test hook) | `<release>-test` | TCP smoke checks; run with `helm test <release>` |
+| `Deployment` | `<release>` | Silo itself (`Recreate` strategy, `0` or `1` replica) |
+| `Service` | `<release>` | Carries `web` (`8090→8080`), `jellyfin` (`8096`), and `audiobookshelf` (`13378`) |
+| `ServiceAccount` | `<release>` | `automountServiceAccountToken: false` (Silo does not call the K8s API) |
+| `StatefulSet` + headless `Service` | `<release>-postgres` | `pgvector/pgvector:pg18`, `listen_addresses=*`, `pg_stat_statements` preloaded |
+| `StatefulSet` + headless `Service` | `<release>-redis` | `redis:8.4-alpine` (pinned minor, default cache backend) |
+| `StatefulSet` + headless `Service` | `<release>-dragonfly` | DragonflyDB `v2.0.2` (pinned), only with `dragonfly.enabled=true` — replaces Redis |
+| `StatefulSet` + headless `Service` | `<release>-meilisearch` | `getmeili/meilisearch:v1.54.0` (pinned), only with `meilisearch.enabled=true` |
+| `PersistentVolumeClaim` (×8) | `<release>-{media,plugins,artwork,backups,compat,transcode,download-artifacts,catalog-seeds}` | Silo's data directories (all carry `helm.sh/resource-policy: keep`) |
+| `volumeClaimTemplates` | `data-<sts>-0` | PostgreSQL, Redis / DragonflyDB, and Meilisearch data |
+| `Secret` | `<release>-postgres-auth` | Generated PostgreSQL password + assembled `DATABASE_URL` (skipped when using `postgres.auth.existingSecret`) |
+| `Secret` *(optional)* | `<release>-silo-auth` / `<release>-meilisearch-auth` | Created only when passing `silo.secretKey` or `meilisearch.masterKey` inline |
+| `Gateway` *(optional)* | `<release>-gateway` | Created only with `gateway.gateway.create=true` |
+| `HTTPRoute` *(optional)* | `<release>` (+ `-jellyfin`, `-audiobookshelf`) | Created only with `gateway.enabled=true` |
+| `NetworkPolicy` *(optional)* | `<release>-{postgres,redis,dragonfly,meilisearch}` | Default-deny ingress + egress per datastore when `networkPolicy.enabled=true` |
+| `Job` *(helm test hook)* | `<release>-test` | TCP smoke checks; run with `helm test <release>` |
 
-## docker-compose → chart mapping
+<details>
+<summary>Docker Compose → Helm chart mapping</summary>
 
-| compose | chart |
+| `docker-compose.advanced.yml` | Chart equivalent |
 | --- | --- |
-| `postgres` service | `postgres.enabled` (StatefulSet) |
-| `shm_size: 8gb` | `postgres.shmSize` — tmpfs `emptyDir{medium: Memory}` mounted at `/dev/shm` |
+| `postgres` service | `postgres.enabled` (`StatefulSet`) |
+| `shm_size: 8gb` | `postgres.shmSize` — tmpfs `emptyDir{medium: Memory}` at `/dev/shm` |
 | `command: [postgres, -c, ...]` | `postgres.args` |
-| `redis` service | `redis.enabled` (StatefulSet) — or `dragonfly.enabled=true` to swap in Redis-wire-compatible DragonflyDB |
-| `meilisearch` with `profiles: [search]` | `meilisearch.enabled=false` by default; enabling without a master key fails rendering, like the compose entrypoint check |
+| `redis` service | `redis.enabled` (`StatefulSet`) — or `dragonfly.enabled=true` for DragonflyDB |
+| `meilisearch` (`profiles: [search]`) | `meilisearch.enabled=false` by default; fails render without a master key |
 | `stop_grace_period: 2m` | `silo.terminationGracePeriodSeconds: 120` |
-| `cap_add: [NET_ADMIN]` | `silo.capabilities: [NET_ADMIN]` (set `[]` to undo) |
-| `depends_on: condition: service_healthy` | `silo.initContainers.enabled` — a small busybox init container waits for postgres/redis |
-| `PUID` / `PGID` | `silo.puid` / `silo.pgid` → `PUID`/`PGID` env vars (the image's s6 init drops privileges to them; `fsGroup` = pgid) |
+| `cap_add: [NET_ADMIN]` | `silo.capabilities: [NET_ADMIN]` (set `[]` to remove) |
+| `depends_on: condition: service_healthy` | `silo.initContainers.enabled` — busybox `wait-for-datastores` init container |
+| `PUID` / `PGID` | `silo.puid` / `silo.pgid` → `PUID`/`PGID` env vars (s6 drops privileges; `fsGroup` = `pgid`) |
 | `${MEDIA_ROOT}:...:ro` | `silo.persistence.media` (PVC or `existingClaim`, mounted read-only) |
-| `SILO_DATA_ROOT` subdirectories | one PVC each under `silo.persistence.*` |
-| `/proc/{meminfo,stat,loadavg}` host mounts | `silo.hostProc.enabled` (**off by default** — only useful when the Kubernetes nodes are themselves LXC containers; needs hostPath permissions) |
+| `SILO_DATA_ROOT` subdirectories | One PVC each under `silo.persistence.*` (supports `enabled: false` or `type: emptyDir`) |
+| `/proc/{meminfo,stat,loadavg}` host mounts | `silo.hostProc.enabled` (**off by default** — only useful on LXC-backed nodes) |
 | `devices: [/dev/dri:/dev/dri]` | `silo.transcode.vaapi.enabled=true` |
-| NVIDIA `deploy.resources.reservations.devices` | `silo.transcode.nvidia.enabled=true` (+ `runtimeClassName`, `count`) |
-| `PORT` / `JF_PORT` / `ABS_PORT` host mappings | `service.ports.*` (container always listens on 8080/8096/13378) |
+| NVIDIA `deploy.resources.reservations.devices` | `silo.transcode.nvidia.enabled=true` (`runtimeClassName`, `count`) |
+| `PORT` / `JF_PORT` / `ABS_PORT` | `service.ports.*` (container always listens on `8080`/`8096`/`13378`) |
 | `env_file: .env` | `silo.extraEnv` |
 | `POSTGRES_TUNE` | `silo.postgresTune` (default `auto`) |
+
+</details>
+
+---
 
 ## Configuration
 
 ### Media
 
-Point Silo at your media with a PVC:
+Point Silo at your media with a chart-managed PVC:
 
 ```yaml
 silo:
   persistence:
     media:
       size: 100Gi
-      storageClass: fast-nvme   # or use the top-level storageClass
+      storageClass: fast-nvme   # or set top-level storageClass
 ```
 
-or at an existing claim (e.g. an NFS-backed one):
+Or bind an existing claim (e.g. an NFS-backed volume):
 
 ```yaml
 silo:
@@ -112,24 +188,17 @@ silo:
       existingClaim: media-nfs
 ```
 
-The media is mounted read-only (`readOnly: true`), like compose. The image's
-s6 init drops privileges to `PUID:PGID` (default 1000:1000), which needs read
-access to the media; the chart sets `fsGroup` to PGID so fresh PVC mounts are
-group-accessible.
+Media is mounted read-only (`readOnly: true`). The image's s6 init drops privileges to `PUID:PGID` (default `1000:1000`), which needs read access to the media; `fsGroup` is set to `pgid` so fresh PVC mounts are group-accessible.
+
+> [!TIP]
+> Any entry under `silo.persistence.*` also supports `enabled: false` to omit the volume, or `type: emptyDir` (with optional `medium: Memory` and `sizeLimit`) for ephemeral scratch space such as `transcode`.
 
 ### Backups volume
 
-Since 0.4.1 the chart ships a dedicated volume for Silo's own backups
-(`silo.persistence.backups`, mounted at `/var/lib/silo/backups`). Silo's
-pre-migration guard refuses to run database migrations unless `1.5x the
-previous backup + 1GB` is free at the backup destination — a budget a small
-data claim cannot honor once a few backups exist, and then upgrades stall
-until you free space. Give the destination its own room:
+Since `0.4.1`, the chart provisions a dedicated volume for Silo's own backups (`silo.persistence.backups`, default `20Gi`, mounted at `/var/lib/silo/backups`). Silo's pre-migration guard refuses to run database migrations unless **`1.5×` the previous backup + `1 GB`** is free at the backup destination — keeping it on its own claim prevents upgrades from stalling when a small data volume fills up.
 
-1. In Silo, set the backup destination to `/var/lib/silo/backups`
-   (Settings → Backups). The chart only provides the volume; the app stores
-   the destination path in its own settings.
-2. Grow it before it fills — PVCs never shrink:
+1. In Silo, set the backup destination to `/var/lib/silo/backups` (**Settings → Backups**). The chart only provides the volume; the app stores the path in its own settings.
+2. Grow it *before* it fills — PVCs cannot shrink:
 
    ```yaml
    silo:
@@ -138,11 +207,8 @@ until you free space. Give the destination its own room:
          size: 50Gi
    ```
 
-   If you ever resized the claim manually with `kubectl patch`, mirror the
-   live size in your values (`--set silo.persistence.backups.size=...`)
-   before upgrading: a chart size below the live claim fails the upgrade
-   with a forbidden-shrink error.
-3. Or bring your own claim:
+   If you ever resize the claim manually with `kubectl patch`, mirror the live size in your values before upgrading — a chart size below the live claim fails `helm upgrade` with a forbidden-shrink error.
+3. Or attach an existing claim:
 
    ```yaml
    silo:
@@ -151,67 +217,55 @@ until you free space. Give the destination its own room:
          existingClaim: backup-nfs
    ```
 
-Retention and pruning of old backups stay the app's job (Settings → Backups);
-size the volume for a few backups plus the guard's margin. Like every data
-claim, the backups PVC carries `helm.sh/resource-policy: keep` and survives
-`helm uninstall`.
+Retention and pruning remain managed inside Silo (**Settings → Backups**). Like every chart-managed data claim, `backups` carries `helm.sh/resource-policy: keep` and survives `helm uninstall`.
 
-### Runtime user (root init, non-root escape hatch)
+### Runtime user (root init & non-root escape hatch)
 
-The Silo image uses an s6-overlay init that **must start as root** and then
-drops privileges to `PUID:PGID` itself — exactly how the compose stack runs
-it (compose sets no `user:`). The chart therefore does not set `runAsUser`;
-forcing uid 1000 at start makes the init abort with *"Started as uid …, but
-this image's init needs root"*.
+The Silo image uses an `s6-overlay` init that **must start as root** and drops privileges to `PUID:PGID` itself. The chart therefore omits `runAsUser` by default; forcing UID `1000` at startup causes the init to abort with *"Started as uid …, but this image's init needs root"*.
 
-If your cluster enforces the `restricted` pod-security profile (or you just
-want a non-root container), enable the image's documented escape hatch:
+If your cluster enforces the `restricted` Pod Security Standard (or you want a strictly non-root container), enable the image's documented escape hatch:
 
 ```yaml
+postgres:
+  enabled: false
+
+redis:
+  enabled: false
+
 silo:
   nonRootMode: true          # runAsNonRoot as puid:pgid, command: ["silo"]
-  databaseUrlOverride: postgres://silo:pass@my-cluster:5432/silo?sslmode=disable
-  redisUrlOverride: redis://my-redis:6379
-  postgres:
-    enabled: false
+  databaseUrlExistingSecret: silo-db-url
+  redisUrlExistingSecret: silo-redis-url
 ```
 
-Per the image's docs, non-root mode requires an external PostgreSQL, so the
-chart fails rendering if `databaseUrlOverride` is missing in this mode.
+Per upstream docs, non-root mode requires an external PostgreSQL, so the chart fails rendering if neither `silo.databaseUrlOverride` nor `silo.databaseUrlExistingSecret` is set. (See [Data ownership](#data-ownership-take-ownership-init) for pre-owning volumes in this mode.)
 
-### Database / cache
+### Database & cache
 
-- PostgreSQL password: leave `postgres.auth.password` empty and the chart
-  generates a random one on first install and keeps it stable across upgrades
-  (stored in `<release>-postgres-auth`). Set `postgres.auth.password`
-  explicitly, or bring your own `postgres.auth.existingSecret` (key:
-  `postgres.auth.existingSecretPasswordKey`, default `postgres-password`).
-- External managed services: disable the built-ins and point Silo elsewhere —
-  the chart fails fast if you forget the URLs:
+- **PostgreSQL password:** Leave `postgres.auth.password` empty and the chart generates a random 24-character password on first install, keeping it stable across upgrades via Helm `lookup` on `<release>-postgres-auth`.
+  - **GitOps note (ArgoCD / Flux):** `lookup` returns empty during offline `helm template`, causing drift on every sync. Supply `postgres.auth.existingSecret` together with `postgres.auth.existingSecretUrlKey` instead (the URL is injected via `secretKeyRef` and never rendered into the pod spec).
+  - Setting `postgres.auth.existingSecret` *without* `existingSecretUrlKey` resolves the password via `lookup` and renders the assembled `DATABASE_URL` in plain text in the Deployment spec (and fails offline rendering).
+- **External managed services:** Disable the built-ins and point Silo elsewhere — rendering fails fast if URLs are missing:
 
   ```yaml
   postgres:
     enabled: false
   redis:
     enabled: false
-  silo:
-    databaseUrlOverride: postgres://silo:pass@my-cluster:5432/silo?sslmode=disable
-    redisUrlOverride: redis://my-redis:6379
-  ```
 
-  Note: with `databaseUrlOverride` (or `postgres.auth.existingSecret` without
-  `existingSecretUrlKey`) the `DATABASE_URL` is rendered into the Deployment
-  spec as plain text, so restrict `kubectl get deployment` access accordingly.
-  With `postgres.auth.existingSecret` + `postgres.auth.existingSecretUrlKey`
-  the URL is pulled from your secret via `valueFrom` and never appears in the
-  pod spec.
+  silo:
+    # Prefer secret-backed URLs (keeps credentials out of values.yaml & pod specs):
+    databaseUrlExistingSecret: my-pg-secret      # default key: DATABASE_URL
+    redisUrlExistingSecret: my-redis-secret      # default key: REDIS_URL
+
+    # Or inline overrides for quick testing:
+    # databaseUrlOverride: postgres://silo:pass@my-cluster:5432/silo?sslmode=disable
+    # redisUrlOverride: redis://my-redis:6379
+  ```
 
 ### Cache backend: Redis or DragonflyDB
 
-The cache backend (Silo's `REDIS_URL`) is Redis by default. DragonflyDB is a
-drop-in alternative that speaks the Redis wire protocol on the same port
-6379 — Silo's URL simply changes to `<release>-dragonfly:6379`, and the
-init-container wait follows automatically:
+Redis (`8.4-alpine`) is enabled by default. [DragonflyDB](https://www.dragonflydb.io/) is a drop-in alternative speaking the Redis wire protocol on port `6379` — Silo's `REDIS_URL` and the `wait-for-datastores` init container switch automatically:
 
 ```yaml
 redis:
@@ -220,61 +274,38 @@ dragonfly:
   enabled: true
 ```
 
-(The two are mutually exclusive — enabling both fails rendering, as does
-disabling both without `silo.redisUrlOverride`.)
+Enabling both fails rendering, as does disabling both without `silo.redisUrlOverride` or `silo.redisUrlExistingSecret`.
 
-An honest read before you switch, per Dragonfly's own docs and v2.0 sources:
+<details>
+<summary>Honest notes before switching to DragonflyDB (per v2.0 docs & source)</summary>
 
-- **Compatibility**: Dragonfly implements ~190 Redis commands, Lua 5.4.4
-  scripting, pub/sub and streams — the surface a cache/queue client uses.
-  Edge-case differences exist (e.g. 256 MB string limit, expiry clamping
-  beyond ~8.5 years; see its "Differences with Redis" doc). Silo's exact
-  command mix can't be verified from a chart, so smoke-test against your
-  data before switching a loaded release over.
-- **Memory in Kubernetes**: Dragonfly sizes nothing from cgroup limits. Set
-  a container memory limit *and* `--maxmemory` below it, or the pod gets
-  OOM-killed under pressure — same as stock Redis without `maxmemory`, but
-  Dragonfly's baseline footprint is larger. `--cache_mode=true` enables
-  eviction near `--maxmemory`; do **not** use it if queue/job state lives in
-  this backend, eviction would silently drop it.
-- **Threads**: `--proactor_threads=1` is the chart default because Dragonfly
-  sizes its thread pool from the node's core count, not the container's CPU
-  limit. Raise it (and the CPU limit) deliberately.
-- **THP**: the transparent-huge-pages requirement from the 1.x era is gone —
-  the v2.x source contains no THP check, so any node THP setting works.
-- **Version**: pinned `v2.0.2`, the last BSL 1.1 release; with v2.1
-  (2026-11) Dragonfly moved to a source-available license. Bump deliberately.
-- **Expectations**: for a single-instance Silo the throughput win is mostly
-  theoretical — pick Dragonfly for ops preferences (one modern binary,
-  efficient snapshots), not measured speed.
+- **Compatibility:** Implements ~190 Redis commands, Lua 5.4.4 scripting, pub/sub, and streams. Edge-case differences exist (e.g. 256 MB string limit, expiry clamping beyond ~8.5 years). Smoke-test against your own library before switching a loaded release.
+- **Memory in Kubernetes:** Dragonfly does not auto-size from cgroup limits. Set both a container memory limit *and* `--maxmemory` below it to avoid OOM kills. `--cache_mode=true` enables eviction near `--maxmemory` — **do not** enable it if Silo stores queue/job state in the backend.
+- **Threads:** `--proactor_threads=1` is the default because Dragonfly otherwise sizes its thread pool from the *node's* core count rather than the container's CPU limit. Raise it deliberately alongside your CPU limit.
+- **THP:** The transparent-huge-pages requirement from 1.x is gone in v2.x.
+- **Version & license:** Pinned to `v2.0.2` (the last BSL 1.1 release; v2.1 moved to a source-available license in Nov 2026). Bump deliberately.
+- **Expectations:** For a single-instance Silo, the throughput difference is mostly theoretical — choose Dragonfly for operational preferences (single modern binary, efficient snapshots), not raw speed.
+
+</details>
 
 ### Search (Meilisearch)
 
 ```yaml
 meilisearch:
   enabled: true
-  masterKey: "<openssl rand -base64 32>"
+  masterKey: "<openssl rand -base64 32>"   # or use meilisearch.existingSecret
 ```
 
-`masterKey` is required (mirroring the compose entrypoint's check) unless you
-set `meilisearch.existingSecret`. The image is pinned (`v1.54.0`) because
-Meilisearch will not open data written by another version; bump the tag
-deliberately, together with `meilisearch.upgradeDb=true`.
+`masterKey` (or `existingSecret`) is required when enabled. The image is pinned (`v1.54.0`) because Meilisearch refuses to open data written by another version; bump the tag deliberately together with `meilisearch.upgradeDb=true`.
 
-The compose file wires Silo to the search index through its `.env` server
-settings; this chart does not guess the variable name. Point Silo at the
-service explicitly with `silo.extraEnv`, using the variable documented in
-Silo's `.env.example`:
+Point Silo at the service via `silo.extraEnv` using the variable name documented in upstream Silo's `.env.example`:
 
 ```yaml
 silo:
   extraEnv:
-    - name: SILO_MEILI_URL        # ← check Silo's .env.example for the real name
+    - name: SILO_MEILI_URL        # verify exact name in upstream .env.example
       value: http://silo-meilisearch:7700
 ```
-
-(adjust the host to your release name). Meilisearch's `/health` endpoint is
-used for its probes.
 
 ### Hardware transcoding
 
@@ -282,37 +313,28 @@ used for its probes.
 silo:
   transcode:
     vaapi:
-      enabled: true        # Intel/AMD Quick Sync: /dev/dri hostPath
+      enabled: true               # Intel/AMD Quick Sync: /dev/dri hostPath
     nvidia:
-      enabled: true        # needs NVIDIA container runtime + device plugin
+      enabled: true               # requires NVIDIA runtime + device plugin
       count: 1
 ```
 
-VA-API mounts the node's `/dev/dri` directory (customize with
-`silo.transcode.vaapi.hostPath`). NVIDIA sets
-`runtimeClassName: nvidia` and injects an `nvidia.com/gpu` request/limit —
-unless you provide your own `silo.resources` map, which then wins (include the
-GPU claim in it yourself). Note that pods then schedule onto GPU nodes; pin
-the media node with `silo.nodeSelector`/`tolerations` if needed.
+- **VA-API** mounts the node's `/dev/dri` directory (`silo.transcode.vaapi.hostPath`). Add host `video`/`render` GIDs via `silo.supplementalGroups` (e.g. `[44, 109]`) if needed.
+- **NVIDIA** sets `runtimeClassName: nvidia` and merges `nvidia.com/gpu` requests/limits into `silo.resources` (preserving any CPU/memory entries you set, and respecting an explicit `nvidia.com/gpu` if you already specified one).
+- Pin pods to the right node with `silo.nodeSelector` / `silo.tolerations` if your cluster mixes GPU and non-GPU nodes.
 
-### Probes, shutdown, networking
+### Probes, shutdown & networking
 
-- Silo's probes are `tcpSocket` against the always-open 8080 listener — the
-  compose file defines no HTTP healthcheck for Silo, so none was invented.
-  Tune or disable under `silo.probes`.
-- `silo.terminationGracePeriodSeconds: 120` mirrors `stop_grace_period: 2m`;
-  during shutdown Silo fails readiness and keeps serving in-flight requests.
-- `silo.capabilities: [NET_ADMIN]` reproduces compose's BBR congestion-control
-  setup; set `[]` to remove the capability, or turn parts off with
-  `SILO_NET_TCP_CONGESTION=off` / `SILO_NET_TCP_SEND_BUFFER=off` via
-  `silo.extraEnv`.
-- Updates use strategy `Recreate` because all claims are ReadWriteOnce.
+- **Probes:** `tcpSocket` against port `8080` (upstream Compose defines no HTTP healthcheck). Tune or disable under `silo.probes`.
+- **Graceful shutdown:** `silo.terminationGracePeriodSeconds: 120` mirrors `stop_grace_period: 2m`.
+- **Linux capabilities:** `silo.capabilities: [NET_ADMIN]` mirrors Compose's BBR congestion-control setup. Set `[]` to remove it, or disable pieces individually with `SILO_NET_TCP_CONGESTION=off` / `SILO_NET_TCP_SEND_BUFFER=off` in `silo.extraEnv`.
+- **Update strategy:** Defaults to `Recreate` because all data PVCs are `ReadWriteOnce`.
 
 ### Gateway API
 
-The chart speaks Gateway API (`gateway.networking.k8s.io/v1`, standard
-channel) instead of the legacy Ingress. With the Gateway API CRDs installed,
-the minimal setup attaches the HTTPRoutes to an existing Gateway:
+The chart uses `gateway.networking.k8s.io/v1` (standard channel) instead of legacy `Ingress`.
+
+**Attach to an existing Gateway:**
 
 ```yaml
 gateway:
@@ -322,12 +344,10 @@ gateway:
   parentRefs:
     - name: my-gateway
       namespace: gateway-system
-      sectionName: https     # optional: pick one listener
+      sectionName: https          # optional
 ```
 
-This creates an HTTPRoute for the web UI pointing at the release Service on
-port 8090. Alternatively, let the chart create its own Gateway (requires a
-`gatewayClassName` installed in the cluster, e.g. `envoy`, `cilium`, `nginx`):
+**Or let the chart create a Gateway** (requires an installed `GatewayClass`, e.g. `envoy`, `cilium`, `nginx`):
 
 ```yaml
 gateway:
@@ -339,9 +359,7 @@ gateway:
     gatewayClassName: envoy
 ```
 
-With no `listeners` override this Gateway listens on plain HTTP port 80 and
-accepts routes from its own namespace; override `gateway.gateway.listeners`
-to terminate TLS, e.g.:
+By default, the created Gateway listens on plain HTTP port `80` and accepts routes from its own namespace. Override `gateway.gateway.listeners` for TLS termination:
 
 ```yaml
 gateway:
@@ -360,9 +378,7 @@ gateway:
             from: Same
 ```
 
-The Jellyfin- and Audiobookshelf-compatible ports are plain client APIs —
-client apps expect a dedicated hostname, not a path prefix, so each gets its
-own optional HTTPRoute with its own hostnames:
+**Optional Jellyfin / Audiobookshelf routes** (each gets its own `HTTPRoute` attached to the same `parentRefs`):
 
 ```yaml
 gateway:
@@ -376,264 +392,186 @@ gateway:
       - audiobooks.example.com
 ```
 
-(they attach to the same parentRefs as the web route). Misconfigurations fail
-at render time: enabling the gateway without hostnames, without a parent
-(`parentRefs` or `gateway.create`), or with `create=true` but no
-`gatewayClassName`.
+> [!TIP]
+> For long media streams, consider setting `gateway.timeouts: { request: "0s", backendRequest: "0s" }`. Misconfigurations (missing hostnames, missing parent, both `parentRefs` and `gateway.create`, or missing `gatewayClassName`) fail at render time.
 
 ### Network isolation (optional)
 
-`networkPolicy.enabled=true` creates one NetworkPolicy per in-cluster
-datastore (postgres, redis/dragonfly, meilisearch) with **default-deny
-ingress and egress**: ingress only from this release's Silo pods in the same
-namespace (plus the `helm test` job, so `helm test` still passes), and no
-egress at all — a datastore never initiates connections. Requires a CNI that
-enforces NetworkPolicy (Calico/Cilium/kube-router do; flannel does not).
-Widen the posture with `networkPolicy.extraIngress` / `networkPolicy.extraEgress`
-(raw NetworkPolicy `ingress`/`egress` items, appended to every datastore
-policy) — e.g. an admin pod, a monitoring scraper, or DNS — or disable the
-policies if you run cross-namespace database tooling.
+Set `networkPolicy.enabled=true` to create one `NetworkPolicy` per enabled in-cluster datastore with **default-deny ingress and egress**: ingress is permitted only from this release's Silo pods (and the `helm test` job, when `tests.enabled=true`) in the same namespace, and egress is denied entirely.
 
-### Capability hardening (opt-in Drop ALL)
+Widen rules via `networkPolicy.extraIngress` / `networkPolicy.extraEgress` (raw `NetworkPolicy` items appended to every datastore policy) for admin pods, monitoring scrapers, or DNS.
 
-By default every workload keeps the **full default Linux capability set**
-(compose parity, including the risky Docker defaults `NET_RAW`, `SYS_CHROOT`,
-`MKNOD`, `AUDIT_WRITE`, `SETFCAP`, ...). Hardening is opt-in per component:
-set `dropAllCapabilities: true` to drop everything (`capDrop: [ALL]`) and
-re-add only a minimal list:
+### Capability hardening (opt-in)
 
-| workload | recommended `capabilities` list | why |
+By default every workload keeps the **full default Linux capability set** for Compose parity. Set `dropAllCapabilities: true` per component to drop `ALL` and re-add only a minimal list:
+
+| Workload | Recommended `capabilities` | Why |
 | --- | --- | --- |
-| silo | `CHOWN, FOWNER, DAC_OVERRIDE, SETGID, SETUID` + your `silo.capabilities` (`NET_ADMIN`) | root s6 init chowns data dirs and drops to `PUID:PGID`; BBR / send-buffer helper |
-| postgres, redis | `CHOWN, FOWNER, DAC_OVERRIDE, SETGID, SETUID` | entrypoint chowns the data dir, gosu privilege drop; `DAC_OVERRIDE` is needed on data volumes created by older releases (0700 dirs owned by the server uid) |
-| dragonfly | `CHOWN, FOWNER, DAC_OVERRIDE` | the entrypoint chowns the data dir to dfly before exec |
-| meilisearch | — | image runs as root (no USER directive), so the fresh data PVC is writable as-is; pod `fsGroup: 1000` keeps it working if a later image switches to a non-root user |
+| `silo` | Automatically adds `CHOWN, FOWNER, DAC_OVERRIDE, SETGID, SETUID` + `silo.capabilities` (`NET_ADMIN`) | Root s6 init chowns data dirs and drops to `PUID:PGID`; BBR helper |
+| `postgres`, `redis` | `[CHOWN, FOWNER, DAC_OVERRIDE, SETGID, SETUID]` | Entrypoint chowns data dir and drops via `gosu`; `DAC_OVERRIDE` is needed on pre-existing `0700` volumes |
+| `dragonfly` | `[CHOWN, FOWNER, DAC_OVERRIDE]` | Entrypoint chowns data dir to `dfly` before `exec` |
+| `meilisearch` | `[]` | Image (`v1.54.0`) runs as root (no `USER` directive); pod `fsGroup: 1000` provides insurance for future non-root images |
 
-If an image update ever needs a capability, add it to that component's
-`capabilities` list; set `dropAllCapabilities: false` on any component to
-restore the full default set (compose parity).
+### Data ownership (`take-ownership` init)
 
-### Data ownership (take-ownership init)
+Fresh PVCs arrive **root-owned**, and kubelet's `fsGroup` only adjusts the group — never the owning UID. The Silo image's init only chowns `/config/silo` and `/tmp/silo-*`, leaving `/var/lib/silo/{plugins,artwork,compat,backups}` owned by root. Because Silo's plugin trust model refuses a plugin/TUF cache (`@sigstore-tuf`) owned by another UID or writable by group/other, the chart includes a `take-ownership` init container (skipped in `nonRootMode`).
 
-A fresh PVC arrives **root-owned**, and kubelet's `fsGroup` fixes only the
-group — never the owning uid. The Silo image's own init hands `/config/silo`
-and `/tmp/silo-*` to the `silo` account, but this chart mounts the app-owned
-data outside those paths (`/var/lib/silo/plugins`, `artwork`, `compat`,
-`backups`), so nothing ever chowns them. That bites hardest on the plugin
-cache: Silo's plugin trust model refuses a plugin/TUF cache owned by another
-uid or writable by group/other users, so the server fails on
-`<plugin cache>/@sigstore-tuf` with a refusal like *"owned by uid 0, not this
-process's uid 1000"*. A manual `kubectl exec ... chmod` cannot fix that — the
-mode bits change, the owner stays root.
+In `nonRootMode`, pre-own all app-owned volumes once after install (including `/tmp/silo-transcode` and `/tmp/silo-download-artifacts`) using a one-off helper pod.
 
-The chart therefore renders a `take-ownership` init container (busybox, runs
-as root with only `CHOWN` and `DAC_OVERRIDE` granted, everything else
-dropped) that mirrors the image's `own_tree`: every entry not already
-`PUID:PGID` is chowned in the app-owned mounts, and the plugin cache root —
-plus `@sigstore-tuf` when present — is kept private `0700`. It runs after
-kubelet's fsGroup walk, so it re-secures the cache on every start whatever
-`fsGroupChangePolicy` says. The init is skipped in `nonRootMode` (it must run
-as root, which the `restricted` pod-security profile forbids): there you own
-the volumes yourself — e.g. a one-off privileged helper pod that mounts the
-claims and runs `chown -R 1000:1000 /var/lib/silo /tmp/silo-transcode
-/tmp/silo-download-artifacts` once after install — all the app-owned mounts,
-including the two /tmp-backed ones the image's own init normally handles.
+<details>
+<summary>Full volume-ownership matrix</summary>
 
-For the record, the full ownership picture — who takes ownership of what,
-and when:
-
-| Volume | Backing | Ownership taken by |
+| Volume | Backing | Ownership handled by |
 | --- | --- | --- |
-| `/var/lib/silo/plugins` (incl. `@sigstore-tuf`) | PVC | `take-ownership` init — chown `PUID:PGID`, cache root private `0700` |
+| `/var/lib/silo/plugins` (incl. `@sigstore-tuf`) | PVC | `take-ownership` init — chown `PUID:PGID`, cache root `0700` |
 | `/var/lib/silo/artwork`, `compat`, `backups` | PVC | `take-ownership` init — chown `PUID:PGID` |
-| `/tmp/silo-transcode`, `/tmp/silo-download-artifacts` | PVC | the image's own init (`own_tree silo`) |
-| `/mnt/media`, `/catalog-seeds` | read-only mounts | nobody — Silo only reads |
-| postgres data | VCT | image entrypoint (root chown) + pod `fsGroup: 999` |
-| redis / dragonfly data | VCT | image entrypoint (root chown) |
-| meilisearch data | VCT | image runs as root; pod `fsGroup: 1000` as non-root insurance |
-| app caches under `/tmp` (`silo-uploads`, `silo-diagnostics-uploads`, `silo-ebook-epub`) | container fs | Silo creates them `0700` itself; the image init wipes any it does not fully own |
+| `/tmp/silo-transcode`, `/tmp/silo-download-artifacts` | PVC | Image's own init (`own_tree silo`) |
+| `/mnt/media`, `/catalog-seeds` | Read-only mounts | None — Silo only reads |
+| PostgreSQL data | VCT | Image entrypoint (root chown) |
+| Redis / DragonflyDB data | VCT | Image entrypoint (root chown; Dragonfly also sets pod `fsGroup: 999`) |
+| Meilisearch data | VCT | Image runs as root; pod `fsGroup: 1000` as non-root insurance |
+| App caches under `/tmp` (`silo-uploads`, `silo-diagnostics-uploads`, `silo-ebook-epub`) | Container FS | Silo creates them `0700`; image init wipes any it does not own |
 
-Everything except the read-only media re-chowns automatically after a
-`PUID`/`PGID` change, because every mechanism above runs on every start.
+</details>
 
-### Upgrade notes (0.5.2)
+---
 
-- **New `take-ownership` init container (rendered by default):** a plugin
-  cache whose `@sigstore-tuf` directory was created by root (for example
-  after one run of the image with the wrong uid) cannot be repaired with
-  `chmod` — Silo refuses caches owned by another uid, and mode bits never
-  change the owner. The init mirrors the image's `own_tree`: in the
-  app-owned mounts (`plugins`, `artwork`, `compat`, `backups`) every entry
-  not already `PUID:PGID` is chowned, and the plugin cache root is kept
-  private `0700`. It runs as root with only `CHOWN` and `DAC_OVERRIDE`
-  granted, after kubelet's fsGroup walk, on every start. Skipped entirely
-  in `nonRootMode` (root is forbidden there) — pre-own the volumes
-  yourself, now including `/tmp/silo-transcode` and
-  `/tmp/silo-download-artifacts` (see "Data ownership" above).
-- **Documentation corrections:** the meilisearch image (v1.54.0) runs as
-  root — no `USER` directive — not as its own non-root user; the pod
-  `fsGroup: 1000` stays as insurance and is now asserted by the B test
-  scenario. The README gained the full volume-ownership matrix.
+## Values Reference
 
-### Upgrade notes (0.5.0)
-
-- **Defaults restore the full default capability set (compose parity):**
-  `dropAllCapabilities` now defaults to `false` on every workload — the
-  `capDrop: [ALL]` hardening shipped by default in 0.4.1/0.4.2 caused
-  startup failures on existing data volumes (missing `DAC_OVERRIDE` /
-  `CHOWN`). If you opt back in with `dropAllCapabilities: true`, use the
-  recommended lists from "Capability hardening" (postgres/redis need
-  `DAC_OVERRIDE`, dragonfly needs `CHOWN`).
-- **Resource-name length guard:** `fullname` is truncated to 44 characters so
-  suffixed names (`-download-artifacts`, ...) stay inside Kubernetes' 63-char
-  DNS label limit. Only matters if your release name is long: if truncation
-  changes your resource names, PVCs would be recreated (data loss) — set
-  `fullnameOverride` to your existing names (or stay on 0.4.x) before upgrading.
-- `silo.replicaCount` may now be `0` (maintenance/migration) or `1`.
-- `gateway.gateway.create=true` and `gateway.parentRefs` are mutually
-  exclusive; rendering fails if both are set (previously `parentRefs`
-  silently won).
-- The `wait-for-datastores` init container only renders when an in-cluster
-  datastore (postgres/redis/dragonfly) is enabled — external-only installs
-  no longer start a sidecar that waits on services that don't exist.
-- New: secret-backed `silo.databaseUrlExistingSecret` /
-  `silo.redisUrlExistingSecret` (credentials leave the pod spec), per-volume
-  `enabled: false` and `type: emptyDir`, checksum annotations that roll pods
-  when explicit secrets change, and hardened init/test pods (non-root, drop
-  ALL capabilities).
-
-## Migrating from docker compose
-
-There is no in-place upgrade: Kubernetes reads different volumes. A manual
-migration is:
-
-1. Stop the compose stack.
-2. Dump PostgreSQL from the old container
-   (`docker exec <pg> pg_dump -U silo silo > silo.sql`).
-3. Restore media access: either give the cluster a PVC backed by the same
-   storage (`existingClaim`), or copy the tree into the new
-   `<release>-media` volume (e.g. with a helper pod and `kubectl cp`).
-4. `helm install` the chart, then restore the dump into the new database
-   (`psql -U silo silo < silo.sql`).
-5. Copy the contents of `plugins`, `artwork`, `compat`, `transcode`,
-   `download-artifacts`, `catalog-seeds`, `redis`, `meilisearch` from your
-   `SILO_DATA_ROOT` into the matching PVCs the same way, with the release
-   scaled down (`kubectl scale deployment silo --replicas=0`).
-
-## Values reference
+The table below covers the most commonly tuned keys. See [values.yaml](values.yaml) for the complete annotated specification.
 
 | Key | Default | Notes |
 | --- | --- | --- |
-| `storageClass` | `""` | cluster default; per-claim `storageClass` overrides |
-| `imagePullSecrets` | `[]` | applied to every component |
-| `postgres.enabled` | `true` | disable + `silo.databaseUrlOverride` for external DB |
-| `postgres.shmSize` | `8Gi` | tmpfs `/dev/shm` (compose `shm_size`) |
+| `storageClass` | `""` | Cluster default; per-claim `storageClass` overrides |
+| `imagePullSecrets` | `[]` | Applied to every component |
+| `postgres.enabled` | `true` | Disable + set `silo.databaseUrlExistingSecret` / `databaseUrlOverride` for external DB |
+| `postgres.auth.existingSecret` | `""` | Bring your own PostgreSQL secret (pair with `existingSecretUrlKey` for GitOps) |
+| `postgres.auth.existingSecretUrlKey` | `""` | Read full `DATABASE_URL` via `valueFrom` |
+| `postgres.shmSize` | `8Gi` | tmpfs `/dev/shm` |
 | `postgres.persistence.size` | `20Gi` | |
-| `redis.enabled` | `true` | disable + `silo.redisUrlOverride` |
+| `redis.enabled` | `true` | Disable + set `dragonfly.enabled` or external Redis URL |
+| `redis.image.tag` | `8.4-alpine` | Pinned minor |
 | `redis.persistence.size` | `8Gi` | |
-| `dragonfly.enabled` | `false` | Redis wire-compatible replacement for the Redis StatefulSet |
-| `dragonfly.image.tag` | `v2.0.2` | pinned (last BSL 1.1 release) |
-| `dragonfly.args` | `--alsologtostderr --proactor_threads=1` | add `--maxmemory`/`--cache_mode` deliberately |
+| `dragonfly.enabled` | `false` | Redis-wire-compatible replacement for Redis |
+| `dragonfly.image.tag` | `v2.0.2` | Pinned (last BSL 1.1 release) |
+| `dragonfly.args` | `[--alsologtostderr, --proactor_threads=1]` | Add `--maxmemory` / `--cache_mode` deliberately |
 | `dragonfly.persistence.size` | `8Gi` | |
-| `meilisearch.enabled` | `false` | needs `masterKey` or `existingSecret` |
+| `meilisearch.enabled` | `false` | Requires `masterKey` or `existingSecret` |
 | `meilisearch.persistence.size` | `10Gi` | |
-| `silo.replicaCount` | `1` | rendering fails above 1 by design |
-| `silo.existingSecret` | `""` | **required** (or `silo.secretKey` for trials) |
-| `silo.puid` / `silo.pgid` | `1000` / `1000` | PUID/PGID for the s6 privilege drop + `fsGroup` |
-| `silo.nonRootMode` | `false` | skip the root s6 init (`runAsNonRoot`, `command: [silo]`); needs external PostgreSQL |
-| `silo.terminationGracePeriodSeconds` | `120` | compose `stop_grace_period` |
-| `silo.updateStrategy` | `Recreate` | required for RWO claims |
-| `silo.capabilities` | `[NET_ADMIN]` | set `[]` to drop |
-| `silo.transcode.*` | disabled | VA-API hostPath / NVIDIA runtimeClass |
+| `silo.replicaCount` | `1` | `0` (maintenance) or `1` only; fails above `1` |
+| `silo.image.tag` | `""` | Defaults to `Chart.yaml` `appVersion` (`latest`); pin to an upstream `build-N` tag for reproducible deploys |
+| `silo.existingSecret` | `""` | **Required** (or `silo.secretKey` for trials) |
+| `silo.databaseUrlExistingSecret` | `""` | Secret-backed external `DATABASE_URL` (default key: `DATABASE_URL`) |
+| `silo.redisUrlExistingSecret` | `""` | Secret-backed external `REDIS_URL` (default key: `REDIS_URL`) |
+| `silo.puid` / `silo.pgid` | `1000` / `1000` | `PUID`/`PGID` for s6 privilege drop + `fsGroup` |
+| `silo.fsGroupChangePolicy` | `OnRootMismatch` | Fast restarts on large volumes (`OnRootMismatch` or `Always`) |
+| `silo.nonRootMode` | `false` | Skip root s6 init (`runAsNonRoot`, `command: [silo]`); requires external PostgreSQL |
+| `silo.terminationGracePeriodSeconds` | `120` | Compose `stop_grace_period` |
+| `silo.updateStrategy` | `Recreate` | Required for `ReadWriteOnce` claims |
+| `silo.capabilities` | `[NET_ADMIN]` | Set `[]` to remove |
+| `silo.transcode.*` | disabled | VA-API `hostPath` / NVIDIA `runtimeClassName` |
 | `silo.hostProc.enabled` | `false` | `/proc` host mounts (LXC nodes only) |
-| `silo.persistence.*.size` | see values.yaml | one PVC per data dir |
-| `silo.persistence.backups` | `20Gi` → `/var/lib/silo/backups` | dedicated volume for Silo's own backups (see "Backups volume") |
-| `silo.extraEnv` | `[]` | replaces compose `env_file` |
-| `service.type` | `ClusterIP` | ports 8090 / 8096 / 13378 |
-| `gateway.enabled` | `false` | Gateway API HTTPRoute for the web UI |
-| `gateway.hostnames` | `[]` | required when enabled |
-| `gateway.parentRefs` | `[]` | attach to an existing Gateway |
-| `gateway.gateway.create` | `false` | chart-managed Gateway (needs `gatewayClassName`) |
-| `gateway.jellyfin.*` / `gateway.audiobookshelf.*` | disabled | optional HTTPRoutes for the compat ports |
-| `redis.image.tag` | `8.4-alpine` | pinned minor; bump deliberately |
-| `postgres.auth.existingSecretUrlKey` | `""` | take `DATABASE_URL` from your secret via valueFrom |
-| `networkPolicy.enabled` | `false` | default-deny ingress+egress on the datastores |
-| `networkPolicy.extraIngress` / `.extraEgress` | `[]` | widen the datastore policies |
-| `<component>.dropAllCapabilities` | `false` | opt-in capDrop `[ALL]` with minimal re-add (see "Capability hardening"); `false` (default) = compose parity |
+| `silo.persistence.*.size` | see `values.yaml` | One PVC per data dir (supports `enabled: false` and `type: emptyDir`) |
+| `silo.persistence.backups` | `20Gi` | Dedicated backup volume mounted at `/var/lib/silo/backups` |
+| `silo.extraEnv` | `[]` | Replaces Compose `env_file` |
+| `service.type` | `ClusterIP` | Ports `8090` / `8096` / `13378` |
+| `gateway.enabled` | `false` | Gateway API `HTTPRoute` for the web UI |
+| `gateway.hostnames` | `[]` | Required when `gateway.enabled=true` |
+| `gateway.parentRefs` | `[]` | Attach to an existing `Gateway` |
+| `gateway.gateway.create` | `false` | Provision a chart-managed `Gateway` (requires `gatewayClassName`) |
+| `gateway.timeouts` | `{}` | Optional `HTTPRouteRule` timeouts (e.g. `0s` for streaming) |
+| `gateway.jellyfin.*` / `gateway.audiobookshelf.*` | disabled | Optional `HTTPRoute`s for compat ports |
+| `networkPolicy.enabled` | `false` | Default-deny ingress + egress on in-cluster datastores |
+| `networkPolicy.extraIngress` / `.extraEgress` | `[]` | Append rules to every datastore policy |
+| `<component>.dropAllCapabilities` | `false` | Opt-in `capDrop: [ALL]` (`false` = Compose parity) |
 | `tests.enabled` | `true` | `helm test` smoke-check hook |
 
-## Install from this repository
-
-This repository doubles as a Helm repository: the `main` branch holds the
-chart source and the packaged `.tgz`, the `gh-pages` branch holds the
-repository index served by GitHub Pages.
-
-```console
-helm repo add silo https://jpjpjunior.github.io/helm-silo
-helm repo update
-helm install silo silo/silo --set silo.existingSecret=silo-secrets
-```
-
-or install the packaged chart directly from the `main` branch:
-
-```console
-helm install silo \
-  https://raw.githubusercontent.com/jpjpjunior/helm-silo/main/silo-0.4.0.tgz \
-  --set silo.existingSecret=silo-secrets
-```
+---
 
 ## Upgrades
 
-The StatefulSets' `volumeClaimTemplates` carry only version-stable labels
-(chart version labels there would make every `helm upgrade` fail with
-*"updates to statefulset spec ... are forbidden"*, since VCTs are immutable).
-Releases **≤ 0.3.0** had a version-bearing `helm.sh/chart` label on the VCTs;
-when upgrading from such a release to ≥ 0.3.1, recreate the StatefulSets
-**once** (the PVCs are never touched by a StatefulSet delete — data is
-preserved and re-adopted by the recreated StatefulSet):
+```console
+helm repo update
+helm upgrade silo silo/silo --reuse-values
+```
+
+<details>
+<summary><strong>0.5.2</strong> — <code>take-ownership</code> init & permissions audit</summary>
+
+- Added the `take-ownership` init container (rendered by default, skipped in `nonRootMode`) to chown app-owned mounts (`plugins`, `artwork`, `compat`, `backups`) to `PUID:PGID` and keep the plugin cache root private (`0700`).
+- Corrected documentation for Meilisearch `v1.54.0` (runs as root, no `USER` directive) and added the full volume-ownership matrix.
+
+</details>
+
+<details>
+<summary><strong>0.5.0</strong> — Capability defaults, name truncation & new features</summary>
+
+- **Capability defaults restored to Compose parity:** `dropAllCapabilities` now defaults to `false` on every workload (the `0.4.1`/`0.4.2` default caused startup failures on existing volumes missing `DAC_OVERRIDE` / `CHOWN`).
+- **Resource-name length guard:** `fullname` is truncated to 44 characters so suffixed names (`-download-artifacts`, etc.) fit within Kubernetes' 63-character DNS label limit. If your release name was previously truncated differently, check `helm diff` before upgrading — changing PVC names would recreate claims.
+- `silo.replicaCount` now accepts `0` (maintenance/migration) or `1`.
+- `gateway.gateway.create=true` and `gateway.parentRefs` are now mutually exclusive at render time.
+- `wait-for-datastores` renders only when an in-cluster datastore is enabled.
+- Added `silo.databaseUrlExistingSecret`, `silo.redisUrlExistingSecret`, per-volume `enabled: false` and `type: emptyDir`, secret checksum annotations, and hardened init/test pods.
+
+</details>
+
+<details>
+<summary><strong>≤ 0.3.0 → ≥ 0.3.1</strong> — One-time StatefulSet recreation</summary>
+
+StatefulSet `volumeClaimTemplates` carry only version-stable labels (version-bearing `helm.sh/chart` labels on VCTs cause upgrades to fail because VCTs are immutable). When upgrading from `≤ 0.3.0`, orphan-delete the StatefulSets **once** (PVCs and running pods stay intact and are re-adopted):
 
 ```console
 kubectl delete sts silo-postgres silo-redis silo-meilisearch silo-dragonfly \
   --cascade=orphan --ignore-not-found
 helm repo update
-helm upgrade silo silo/silo --version 0.4.0 --reuse-values
+helm upgrade silo silo/silo --reuse-values
 ```
 
-(`--cascade=orphan` keeps the pods running while the objects are recreated;
-the new StatefulSet re-adopts them and rolls them onto the same PVCs.)
-After swapping redis → dragonfly, the old `data-silo-redis-0` PVC can be
-reclaimed once the DragonflyDB backend is verified working.
+After switching Redis → DragonflyDB, you can reclaim the old `data-silo-redis-0` PVC once verified.
 
-## Uninstall & data safety
+</details>
 
-All data PVCs (the seven chart-managed silo volumes and the StatefulSet
-claims) carry the `helm.sh/resource-policy: keep` annotation, so
-`helm uninstall` never deletes data — the claims stay behind. Reclaim them
-deliberately when you really want them gone:
+---
+
+## Migrating from Docker Compose
+
+There is no in-place upgrade from Docker Compose; migrate manually:
+
+1. Stop the Compose stack.
+2. Dump PostgreSQL:
+   ```console
+   docker exec <pg-container> pg_dump -U silo silo > silo.sql
+   ```
+3. Make media available to the cluster — either point `silo.persistence.media.existingClaim` at the same underlying storage, or copy the tree into `<release>-media` via a temporary helper pod.
+4. Install the chart (`helm install`), then restore the dump (`psql -U silo silo < silo.sql`).
+5. Scale Silo down (`kubectl scale deployment silo --replicas=0`), copy `plugins`, `artwork`, `backups`, `compat`, `transcode`, `download-artifacts`, `catalog-seeds`, `redis`, and `meilisearch` from your `SILO_DATA_ROOT` into the matching PVCs, then scale back to `1`.
+
+---
+
+## Uninstall & Data Safety
+
+All **8** chart-managed Silo PVCs carry `helm.sh/resource-policy: keep`, and Kubernetes retains StatefulSet `volumeClaimTemplates` PVCs automatically — so `helm uninstall` never deletes your data. Reclaim them deliberately when you are ready:
 
 ```console
 kubectl delete pvc -l app.kubernetes.io/instance=silo -n <namespace>
 ```
 
+---
+
 ## Publishing (CI)
 
-`.github/workflows/chart.yml` validates every push to `main`: `helm lint`
-(which exercises `values.schema.json` and `NOTES.txt`), the chart validator
-(`ci/validate_chart.py`, 12+ scenarios), and kubeconform.
+[`.github/workflows/chart.yml`](.github/workflows/chart.yml) validates every push to `main` and every pull request with `helm lint` (including `values.schema.json` and `NOTES.txt`), [`ci/validate_chart.py`](ci/validate_chart.py) (render scenarios, determinism, and schema checks), and `kubeconform -strict`.
 
-Releasing is a tag — the workflow packages the chart, commits the `.tgz` to
-`main` and updates the index on `gh-pages` with the built-in `GITHUB_TOKEN`
-(no personal access token involved):
+Releasing is driven by a Git tag matching `Chart.yaml`'s `version`. The workflow packages the chart and pushes the `.tgz` plus updated `index.yaml` to the `gh-pages` branch using `GITHUB_TOKEN`:
 
 ```console
-# after bumping version in Chart.yaml and committing:
-git tag v0.4.0
-git push origin main v0.4.0
+# After bumping `version` in Chart.yaml and committing:
+git tag v<version>
+git push origin main v<version>
 ```
 
-The tag must match `Chart.yaml`'s version (the workflow verifies it). Manual
-publishing still works if Actions are unavailable: `helm package . -d .`,
-regenerate the index on `gh-pages` (`helm repo index . --url
-https://jpjpjunior.github.io/helm-silo`), and push both branches. Add
-yourself to `maintainers` in `Chart.yaml`, and optionally submit the repo to
-Artifact Hub.
+---
+
+## Trademarks
+
+Silo and the Silo logo are trademarks of Silo Media L.L.C. (see [Silo's brand guidelines](https://siloserver.org/brand)). Helm is a trademark of The Linux Foundation / CNCF.
